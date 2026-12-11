@@ -79,6 +79,7 @@ function discoverAgyModels(agyBin) {
     if (!/^[a-z0-9.-]+$/.test(id)) continue;
     const m = /^(.*)-(low|medium|high|xhigh)$/.exec(id);
     const baseId = m ? m[1] : id;
+    if (/orchestrator/i.test(baseId)) continue;
     const effort = m ? m[2] : null;
     const cleanName = (m ? rawName.replace(/\s*\((Low|Medium|High|XHigh)\)\s*$/i, '') : rawName).trim() || baseId;
     if (!groups.has(baseId)) groups.set(baseId, { id: baseId, name: cleanName, efforts: new Set() });
@@ -110,13 +111,12 @@ function defaultProviderConfig(baseUrl, models) {
   };
 }
 
-async function promptMultiSelect(profiles) {
-  const selected = new Set(profiles.filter(p => p.connected).map(p => p.id));
-  if (selected.size === 0 && profiles.length > 0) selected.add(profiles[0].id);
+async function promptMultiSelect({ title, doneTitle, items, initialSelected, envVar }) {
+  const selected = new Set(initialSelected);
 
-  if (process.env.ASIDE_PROFILES) {
-    const wanted = new Set(process.env.ASIDE_PROFILES.split(',').map(s => s.trim()).filter(Boolean));
-    return profiles.filter(p => wanted.has(p.id)).map(p => p.id);
+  if (envVar && process.env[envVar]) {
+    const wanted = new Set(process.env[envVar].split(',').map(s => s.trim()).filter(Boolean));
+    return items.filter(x => wanted.has(x.id)).map(x => x.id);
   }
 
   let input = process.stdin;
@@ -127,7 +127,7 @@ async function promptMultiSelect(profiles) {
       input = new (await import('node:tty')).ReadStream(fd);
       openedTty = true;
     } catch {
-      return [...selected];
+      return items.filter(x => selected.has(x.id)).map(x => x.id);
     }
   }
 
@@ -144,21 +144,21 @@ async function promptMultiSelect(profiles) {
     if (renderedLines > 0) out.write(`\x1b[${renderedLines}A\x1b[0J`);
     const lines = [];
     if (done) {
-      const names = profiles.filter(p => selected.has(p.id)).map(p => `u/${p.id}${p.label ? ` (${p.label})` : ''}`);
-      lines.push(`${C.green}◇${C.reset}  ${C.bold}연결할 Aside 계정${C.reset}`);
+      const names = items.filter(x => selected.has(x.id)).map(x => x.summary || x.name);
+      lines.push(`${C.green}◇${C.reset}  ${C.bold}${doneTitle}${C.reset}`);
       lines.push(`${C.dim}│${C.reset}  ${names.length ? names.join(', ') : '선택 없음'}`);
     } else {
-      lines.push(`${C.cyan}◆${C.reset}  ${C.bold}연결할 Aside 계정을 선택하세요${C.reset} ${C.dim}(↑↓ 이동, Space 선택, a 전체, Enter 확인)${C.reset}`);
-      for (let i = 0; i < profiles.length; i++) {
-        const p = profiles[i];
+      lines.push(`${C.cyan}◆${C.reset}  ${C.bold}${title}${C.reset} ${C.dim}(↑↓ 이동, Space 선택, a 전체, Enter 확인)${C.reset}`);
+      for (let i = 0; i < items.length; i++) {
+        const x = items[i];
         const active = i === cursor;
-        const checked = selected.has(p.id);
+        const checked = selected.has(x.id);
         const pointer = active ? `${C.cyan}❯${C.reset}` : ' ';
         const box = checked ? `${C.green}◉${C.reset}` : `${C.dim}◯${C.reset}`;
-        const name = active ? `${C.bold}u/${p.id}${C.reset}` : `u/${p.id}`;
-        const label = p.label ? ` ${C.dim}(${p.label})${C.reset}` : '';
-        const tag = p.connected ? ` ${C.yellow}[연결됨]${C.reset}` : '';
-        lines.push(`${C.dim}│${C.reset} ${pointer} ${box} ${name}${label}${tag}`);
+        const name = active ? `${C.bold}${x.name}${C.reset}` : x.name;
+        const detail = x.detail ? ` ${C.dim}(${x.detail})${C.reset}` : '';
+        const tag = x.tag ? ` ${C.yellow}${x.tag}${C.reset}` : '';
+        lines.push(`${C.dim}│${C.reset} ${pointer} ${box} ${name}${detail}${tag}`);
       }
       lines.push(`${C.dim}└${C.reset}  ${C.dim}${selected.size}개 선택됨${C.reset}`);
     }
@@ -188,18 +188,18 @@ async function promptMultiSelect(profiles) {
         reject(new Error('cancelled'));
         return;
       }
-      if (key.name === 'up' || key.name === 'k') cursor = (cursor - 1 + profiles.length) % profiles.length;
-      else if (key.name === 'down' || key.name === 'j') cursor = (cursor + 1) % profiles.length;
+      if (key.name === 'up' || key.name === 'k') cursor = (cursor - 1 + items.length) % items.length;
+      else if (key.name === 'down' || key.name === 'j') cursor = (cursor + 1) % items.length;
       else if (key.name === 'space') {
-        const id = profiles[cursor].id;
+        const id = items[cursor].id;
         if (selected.has(id)) selected.delete(id); else selected.add(id);
       } else if (key.name === 'a') {
-        if (selected.size === profiles.length) selected.clear();
-        else profiles.forEach(p => selected.add(p.id));
+        if (selected.size === items.length) selected.clear();
+        else items.forEach(x => selected.add(x.id));
       } else if (key.name === 'return' || key.name === 'enter') {
         render(true);
         cleanup();
-        resolve(profiles.filter(p => selected.has(p.id)).map(p => p.id));
+        resolve(items.filter(x => selected.has(x.id)).map(x => x.id));
         return;
       }
       render(false);
@@ -217,22 +217,63 @@ const profiles = discoverProfiles();
 
 if (mode === 'select') {
   const outFile = getArg('--out');
+  const modelsOutFile = getArg('--models-out');
   if (!profiles.length) {
     console.log('안내: ~/.aside/u 아래에서 기존 Aside 계정을 찾지 못했습니다. 서버만 설치합니다.');
     if (outFile) writeFileSync(outFile, '');
+    if (modelsOutFile) writeFileSync(modelsOutFile, '');
     process.exit(0);
   }
   try {
-    const picked = await promptMultiSelect(profiles);
-    if (outFile) writeFileSync(outFile, picked.join(','));
+    const initialProfiles = profiles.filter(p => p.connected).map(p => p.id);
+    if (!initialProfiles.length) initialProfiles.push(profiles[0].id);
+    const pickedProfiles = await promptMultiSelect({
+      title: '연결할 Aside 계정을 선택하세요',
+      doneTitle: '연결할 Aside 계정',
+      items: profiles.map(p => ({
+        id: p.id,
+        name: `u/${p.id}`,
+        detail: p.label,
+        tag: p.connected ? '[연결됨]' : '',
+        summary: `u/${p.id}${p.label ? ` (${p.label})` : ''}`,
+      })),
+      initialSelected: initialProfiles,
+      envVar: 'ASIDE_PROFILES',
+    });
+    if (outFile) writeFileSync(outFile, pickedProfiles.join(','));
+
+    if (modelsOutFile) {
+      const agyBin = findAgy(getArg('--agy'));
+      const models = discoverAgyModels(agyBin);
+      if (pickedProfiles.length && models.length) {
+        const existing = new Set();
+        for (const pid of pickedProfiles) {
+          const m = readJsonSafe(path.join(U_DIR, pid, 'models.json'))?.providers?.['agy-cli']?.models || [];
+          m.forEach(x => existing.add(x.id));
+        }
+        const initialModels = models.filter(m => (existing.size ? existing.has(m.id) : true)).map(m => m.id);
+        const pickedModels = await promptMultiSelect({
+          title: '등록할 agy 모델을 선택하세요',
+          doneTitle: '등록할 agy 모델',
+          items: models.map(m => ({ id: m.id, name: m.name, detail: m.id, summary: m.name })),
+          initialSelected: initialModels,
+          envVar: 'ASIDE_MODELS',
+        });
+        writeFileSync(modelsOutFile, pickedModels.join(','));
+      } else {
+        writeFileSync(modelsOutFile, '');
+      }
+    }
   } catch {
     process.exit(130);
   }
 } else {
   const port = getArg('--port') || '8317';
   const ids = (getArg('--profiles') || '').split(',').map(s => s.trim()).filter(Boolean);
+  const wantedModels = new Set((getArg('--models') || '').split(',').map(s => s.trim()).filter(Boolean));
   const agyBin = findAgy(getArg('--agy'));
-  const discovered = discoverAgyModels(agyBin);
+  const discoveredAll = discoverAgyModels(agyBin);
+  const discovered = wantedModels.size ? discoveredAll.filter(m => wantedModels.has(m.id)) : discoveredAll;
   const baseUrl = `http://127.0.0.1:${port}/v1`;
   for (const id of ids) {
     const dir = path.join(U_DIR, id);

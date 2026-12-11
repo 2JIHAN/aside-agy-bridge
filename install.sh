@@ -61,9 +61,11 @@ fi
 echo "agy 로그인 확인됨"
 
 SEL_FILE="$(mktemp)"
-trap 'rm -f "$SEL_FILE"' EXIT
-"$NODE_BIN" "$BRIDGE_DIR/select-accounts.mjs" --out "$SEL_FILE"
+MODELS_FILE="$(mktemp)"
+trap 'rm -f "$SEL_FILE" "$MODELS_FILE"' EXIT
+"$NODE_BIN" "$BRIDGE_DIR/select-accounts.mjs" --agy "$AGY_BIN" --out "$SEL_FILE" --models-out "$MODELS_FILE"
 SELECTED_PROFILES="$(cat "$SEL_FILE")"
+SELECTED_MODELS="$(cat "$MODELS_FILE")"
 
 # 기존 서비스가 있으면 잠시 내려서 기본 포트(8317) 점유 여부를 정확히 확인합니다.
 UID_NUM="$(id -u)"
@@ -132,7 +134,7 @@ echo "- 로그 파일: ${LOG_FILE}"
 
 if [ -n "$SELECTED_PROFILES" ]; then
   echo "- Aside 계정 연결:"
-  "$NODE_BIN" "$BRIDGE_DIR/select-accounts.mjs" --apply --port "$PICKED_PORT" --profiles "$SELECTED_PROFILES" --agy "$AGY_BIN"
+  "$NODE_BIN" "$BRIDGE_DIR/select-accounts.mjs" --apply --port "$PICKED_PORT" --profiles "$SELECTED_PROFILES" --models "$SELECTED_MODELS" --agy "$AGY_BIN"
 else
   echo ""
   echo "선택된 Aside 계정이 없어 모델 설정은 건너뛰었습니다."

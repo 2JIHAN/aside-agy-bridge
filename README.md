@@ -21,11 +21,11 @@ chmod +x install.sh uninstall.sh
 | 단계 | 동작 |
 | :--- | :--- |
 | 1. 환경 확인 | `node`와 `agy` 설치 여부 및 `agy` 로그인 상태(`agy usage`/`models`)를 확인합니다. |
-| 2. 계정 선택 | 터미널 체크박스 UI에서 연결할 Aside 계정(`u/0`, `u/1` 등)을 다중 선택합니다. |
+| 2. 계정·모델 선택 | 터미널 체크박스 UI에서 연결할 Aside 계정(`u/0`, `u/1` 등)과 등록할 `agy` 모델(`orchestrator` 제외)을 다중 선택합니다. |
 | 3. 포트 결정 | 기본 포트(`8317`)가 비어 있으면 사용하고, 이미 사용 중이면 빈 포트를 찾아 고정합니다. |
 | 4. 상시 실행·연결 | `LaunchAgent`를 등록·시작하고, 선택한 계정의 `models.json`에 `agy-cli`를 반영합니다. |
 
-원하는 포트나 계정을 비대화형으로 지정하려면 `PORT=8400 ASIDE_PROFILES=0,1 ./install.sh`처럼 실행할 수 있습니다.
+원하는 포트, 계정, 모델을 비대화형으로 지정하려면 `PORT=8400 ASIDE_PROFILES=0,1 ASIDE_MODELS=gemini-4-neon,gemini-4-hydrogen ./install.sh`처럼 실행할 수 있습니다.
 
 ## 동작 구조
 
