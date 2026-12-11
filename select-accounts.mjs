@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -39,19 +40,73 @@ function discoverProfiles() {
     });
 }
 
-function defaultProviderConfig(baseUrl) {
+const EFFORTS = ['low', 'medium', 'high', 'xhigh'];
+const WANT_EFFORT = { off: 'low', minimal: 'low', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'xhigh' };
+
+function findAgy(explicit) {
+  if (explicit && existsSync(explicit)) return explicit;
+  if (process.env.AGY_BIN && existsSync(process.env.AGY_BIN)) return process.env.AGY_BIN;
+  const dirs = [...(process.env.PATH || '').split(':').filter(Boolean), path.join(homedir(), '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin'];
+  for (const d of dirs) {
+    const p = path.join(d, 'agy');
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
+
+function buildThinkingMap(efforts) {
+  const have = EFFORTS.filter(e => efforts.has(e));
+  const map = {};
+  for (const [level, want] of Object.entries(WANT_EFFORT)) {
+    const wi = EFFORTS.indexOf(want);
+    map[level] = have.reduce((a, b) => (Math.abs(EFFORTS.indexOf(b) - wi) < Math.abs(EFFORTS.indexOf(a) - wi) ? b : a));
+  }
+  return map;
+}
+
+function discoverAgyModels(agyBin) {
+  if (!agyBin) return [];
+  let out = '';
+  try {
+    out = execFileSync(agyBin, ['models'], { encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch {
+    return [];
+  }
+  const groups = new Map();
+  for (const line of out.split('\n')) {
+    const [rawId = '', rawName = ''] = line.split('\t');
+    const id = rawId.trim();
+    if (!/^[a-z0-9.-]+$/.test(id)) continue;
+    const m = /^(.*)-(low|medium|high|xhigh)$/.exec(id);
+    const baseId = m ? m[1] : id;
+    const effort = m ? m[2] : null;
+    const cleanName = (m ? rawName.replace(/\s*\((Low|Medium|High|XHigh)\)\s*$/i, '') : rawName).trim() || baseId;
+    if (!groups.has(baseId)) groups.set(baseId, { id: baseId, name: cleanName, efforts: new Set() });
+    if (effort) groups.get(baseId).efforts.add(effort);
+  }
+  return [...groups.values()].map(g => {
+    const base = { id: g.id, name: g.name, reasoning: g.efforts.size > 0, input: ['text', 'image'], contextWindow: 1000000, maxTokens: 65536 };
+    if (g.efforts.size > 0) base.thinkingLevelMap = buildThinkingMap(g.efforts);
+    return base;
+  });
+}
+
+function fallbackModels() {
+  const map = { off: 'low', minimal: 'low', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'xhigh' };
+  return [
+    { id: 'gemini-4-neon', name: 'Gemini 4 Neon', reasoning: true, input: ['text', 'image'], contextWindow: 1000000, maxTokens: 65536, thinkingLevelMap: map },
+    { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', reasoning: true, input: ['text', 'image'], contextWindow: 1000000, maxTokens: 65536, thinkingLevelMap: map },
+    { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', reasoning: true, input: ['text', 'image'], contextWindow: 1000000, maxTokens: 65536, thinkingLevelMap: map },
+  ];
+}
+
+function defaultProviderConfig(baseUrl, models) {
   return {
     name: 'Agy Cli',
     api: 'openai-completions',
     baseUrl,
     apiKey: 'agy-local',
-    models: [
-      { id: 'gemini-4-neon', name: 'Gemini 4 Neon', reasoning: true, input: ['text', 'image'], contextWindow: 1000000, maxTokens: 65536, thinkingLevelMap: { off: 'low', minimal: 'low', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'xhigh' } },
-      { id: 'hydrogen', name: 'Gemini 4 Hydrogen', reasoning: true, input: ['text', 'image'], contextWindow: 1000000, maxTokens: 65536, thinkingLevelMap: { off: 'low', minimal: 'low', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'xhigh' } },
-      { id: 'argon', name: 'Gemini 4 Argon', reasoning: true, input: ['text', 'image'], contextWindow: 1000000, maxTokens: 65536, thinkingLevelMap: { off: 'low', minimal: 'low', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'xhigh' } },
-      { id: 'carbon', name: 'Gemini 4 Carbon', reasoning: true, input: ['text', 'image'], contextWindow: 1000000, maxTokens: 65536, thinkingLevelMap: { off: 'low', minimal: 'low', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'xhigh' } },
-      { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', reasoning: true, input: ['text', 'image'], contextWindow: 1000000, maxTokens: 65536, thinkingLevelMap: { off: 'low', minimal: 'low', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'xhigh' } },
-    ],
+    models: models.length ? models : fallbackModels(),
   };
 }
 
@@ -176,6 +231,8 @@ if (mode === 'select') {
 } else {
   const port = getArg('--port') || '8317';
   const ids = (getArg('--profiles') || '').split(',').map(s => s.trim()).filter(Boolean);
+  const agyBin = findAgy(getArg('--agy'));
+  const discovered = discoverAgyModels(agyBin);
   const baseUrl = `http://127.0.0.1:${port}/v1`;
   for (const id of ids) {
     const dir = path.join(U_DIR, id);
@@ -185,10 +242,12 @@ if (mode === 'select') {
     if (!data.providers || typeof data.providers !== 'object') data.providers = {};
     if (data.providers['agy-cli']) {
       data.providers['agy-cli'].baseUrl = baseUrl;
+      if (discovered.length) data.providers['agy-cli'].models = discovered;
     } else {
-      data.providers['agy-cli'] = defaultProviderConfig(baseUrl);
+      data.providers['agy-cli'] = defaultProviderConfig(baseUrl, discovered);
     }
     writeFileSync(mfile, JSON.stringify(data, null, 2) + '\n');
-    console.log(`- u/${id}: ${mfile} 등록 완료`);
+    const count = data.providers['agy-cli'].models.length;
+    console.log(`- u/${id}: ${mfile} 등록 완료 (모델 ${count}개)`);
   }
 }

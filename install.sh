@@ -132,7 +132,7 @@ echo "- 로그 파일: ${LOG_FILE}"
 
 if [ -n "$SELECTED_PROFILES" ]; then
   echo "- Aside 계정 연결:"
-  "$NODE_BIN" "$BRIDGE_DIR/select-accounts.mjs" --apply --port "$PICKED_PORT" --profiles "$SELECTED_PROFILES"
+  "$NODE_BIN" "$BRIDGE_DIR/select-accounts.mjs" --apply --port "$PICKED_PORT" --profiles "$SELECTED_PROFILES" --agy "$AGY_BIN"
 else
   echo ""
   echo "선택된 Aside 계정이 없어 모델 설정은 건너뛰었습니다."
