@@ -6,6 +6,7 @@ LABEL="local.aside.agy-bridge"
 PLIST="$HOME/Library/LaunchAgents/${LABEL}.plist"
 LOG_FILE="$HOME/Library/Logs/aside-agy-bridge.log"
 DEFAULT_PORT="${PORT:-8317}"
+CMD="${1:-install}"
 
 find_bin() {
   local name="$1"; shift
@@ -58,7 +59,52 @@ if ! check_agy_login; then
     exit 1
   fi
 fi
-echo "agy 로그인 확인됨"
+echo "agy 로그인 확인됨" "($("$AGY_BIN" --version 2>/dev/null || echo unknown))"
+
+UID_NUM="$(id -u)"
+case "$CMD" in
+  status)
+    echo ""
+    if launchctl print "gui/${UID_NUM}/${LABEL}" >/dev/null 2>&1; then
+      CUR_PORT="$(plutil -extract EnvironmentVariables.PORT raw "$PLIST" 2>/dev/null || echo 8317)"
+      echo "- 서비스 상태: 실행 중 (${LABEL}, 포트 ${CUR_PORT})"
+      if curl -fsS "http://127.0.0.1:${CUR_PORT}/v1/models" >/dev/null 2>&1; then
+        echo "- API 응답: 정상 (http://127.0.0.1:${CUR_PORT}/v1/models)"
+      else
+        echo "- API 응답: 응답 없음"
+      fi
+    else
+      echo "- 서비스 상태: 중지됨"
+    fi
+    for mfile in "$HOME"/.aside/u/*/models.json; do
+      [ -f "$mfile" ] || continue
+      "$NODE_BIN" -e '
+      const fs = require("node:fs");
+      const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      const p = d?.providers?.["agy-cli"];
+      if (p) console.log(`- 연결된 계정: ${process.argv[1]} (${p.baseUrl}, 모델 ${p.models?.length || 0}개)`);
+      ' "$mfile" || true
+    done
+    exit 0
+    ;;
+  sync)
+    "$NODE_BIN" "$BRIDGE_DIR/select-accounts.mjs" --sync --agy "$AGY_BIN"
+    launchctl kickstart -k "gui/${UID_NUM}/${LABEL}" >/dev/null 2>&1 || true
+    echo "모델 목록 동기화 완료"
+    exit 0
+    ;;
+  update)
+    if [ -d "$BRIDGE_DIR/.git" ]; then
+      git -C "$BRIDGE_DIR" pull --ff-only
+    fi
+    exec "$0" install
+    ;;
+  install) ;;
+  *)
+    echo "사용법: $0 [install|status|sync|update]" >&2
+    exit 1
+    ;;
+esac
 
 SEL_FILE="$(mktemp)"
 MODELS_FILE="$(mktemp)"
@@ -68,7 +114,6 @@ SELECTED_PROFILES="$(cat "$SEL_FILE")"
 SELECTED_MODELS="$(cat "$MODELS_FILE")"
 
 # 기존 서비스가 있으면 잠시 내려서 기본 포트(8317) 점유 여부를 정확히 확인합니다.
-UID_NUM="$(id -u)"
 launchctl bootout "gui/${UID_NUM}/${LABEL}" >/dev/null 2>&1 || launchctl unload "$PLIST" >/dev/null 2>&1 || true
 
 PICKED_PORT="$("${NODE_BIN}" -e '

@@ -21,8 +21,8 @@ const WORK_DIR = new URL('./work/', import.meta.url).pathname;
 // agy silently cuts the tail of a single input message above ~200KB (measured with 1.5.16),
 // so larger deltas are sent as several acknowledged turns.
 const CHUNK_CHARS = 120_000;
-const MAX_SESSIONS = 3;
-const IDLE_MS = 15 * 60_000;
+const MAX_SESSIONS = 8;
+const IDLE_MS = 30 * 60_000;
 const EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 
 const IMG_DIR = `${WORK_DIR}imgs/`;
@@ -57,7 +57,11 @@ function loadVariants() {
     log('variants', variants.length);
   });
 }
+execFile(AGY, ['--version'], { cwd: WORK_DIR, timeout: 10_000 }, (err, out) => {
+  log('agy version', err ? `unknown (${err.message})` : out.trim());
+});
 loadVariants();
+setInterval(loadVariants, 6 * 60 * 60_000).unref();
 
 // Aside sends a base id ("gemini-4-neon") plus a thinking level; agy wants a concrete variant.
 function resolveModel(id, effort) {
@@ -178,11 +182,13 @@ function turn(s, text, onDelta, onStep) {
 }
 
 function pickSession(model, items) {
+  let best = null;
   for (const s of sessions) {
     if (s.busy || s.dead || s.model !== model || s.sent.length >= items.length) continue;
-    if (s.sent.every((x, i) => x === items[i])) return s;
+    if (s.sent.every((x, i) => x === items[i]) && (!best || s.sent.length > best.sent.length)) best = s;
   }
-  // Keep the pool small: drop the least recently used idle session.
+  if (best) return best;
+  // Keep the pool bounded: drop the least recently used idle session.
   const idle = [...sessions].filter(s => !s.busy).sort((a, b) => a.last - b.last);
   while (sessions.size >= MAX_SESSIONS && idle.length) kill(idle.shift());
   return newSession(model);
@@ -191,18 +197,64 @@ function pickSession(model, items) {
 setInterval(() => { for (const s of sessions) if (!s.busy && Date.now() - s.last > IDLE_MS) kill(s); }, 60_000).unref();
 
 // ---------- tool-call parsing ----------
-const OPEN = '<tool_call>';
-function parseCalls(text) {
-  const calls = [];
-  for (const m of text.matchAll(/<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/g)) {
-    try {
-      const j = JSON.parse(m[1]);
-      calls.push({ id: `call_${randomUUID().replace(/-/g, '').slice(0, 24)}`, type: 'function',
-        function: { name: j.name, arguments: JSON.stringify(j.arguments ?? {}) } });
-    } catch { log('bad tool_call json', m[1].slice(0, 200)); }
+const OPEN = '<' + 'tool_call>';
+const CLOSE = '</' + 'tool_call>';
+
+// Ignore tool_call tags inside fenced code blocks (```) or inline code (`).
+function scanToolCalls(text) {
+  const matches = [];
+  let inFence = false;
+  let inInline = false;
+  let holdAt = -1;
+  for (let i = 0; i < text.length; i++) {
+    if (!inInline && text.startsWith('```', i)) { inFence = !inFence; i += 2; continue; }
+    if (!inFence && text[i] === '`') { inInline = !inInline; continue; }
+    if (inFence || inInline) continue;
+    if (text.startsWith(OPEN, i)) {
+      let j = i + OPEN.length;
+      while (j < text.length && /\s/.test(text[j])) j++;
+      let end = -1;
+      if (text[j] === '{') {
+        let depth = 0, inStr = false, esc = false;
+        for (; j < text.length; j++) {
+          const ch = text[j];
+          if (esc) { esc = false; continue; }
+          if (inStr) { if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue; }
+          if (ch === '"') inStr = true;
+          else if (ch === '{') depth++;
+          else if (ch === '}' && --depth === 0) { j++; break; }
+        }
+        while (j < text.length && /\s/.test(text[j])) j++;
+        if (depth === 0 && text.startsWith(CLOSE, j)) end = j;
+      } else {
+        end = text.indexOf(CLOSE, i + OPEN.length);
+      }
+      if (end < 0) { holdAt = i; break; }
+      const raw = text.slice(i + OPEN.length, end).trim();
+      try {
+        const j = JSON.parse(raw);
+        if (j && typeof j.name === 'string') {
+          matches.push({ start: i, end: end + CLOSE.length, name: j.name, arguments: JSON.stringify(j.arguments ?? {}) });
+        }
+      } catch { log('bad tool_call json', raw.slice(0, 200)); }
+      i = end + CLOSE.length - 1;
+    }
   }
-  const i = text.indexOf(OPEN);
-  return { content: (i >= 0 ? text.slice(0, i) : text).trim(), calls };
+  if (holdAt < 0 && !inFence && !inInline) {
+    for (let k = Math.min(OPEN.length - 1, text.length); k > 0; k--) {
+      if (OPEN.startsWith(text.slice(-k))) { holdAt = text.length - k; break; }
+    }
+  }
+  return { matches, holdAt };
+}
+
+function parseCalls(text) {
+  const { matches } = scanToolCalls(text);
+  const calls = matches.map(m => ({ id: `call_${randomUUID().replace(/-/g, '').slice(0, 24)}`, type: 'function', function: { name: m.name, arguments: m.arguments } }));
+  let content = '', pos = 0;
+  for (const m of matches) { content += text.slice(pos, m.start); pos = m.end; }
+  content += text.slice(pos);
+  return { content: content.trim(), calls };
 }
 
 // ---------- HTTP ----------
@@ -259,12 +311,11 @@ async function complete(body, res, req) {
     const onDelta = d => {
       text += d;
       if (!stream) return;
-      // Stream plain text live, but hold back anything that may be the start of a tool call.
-      const open = text.indexOf(OPEN);
-      if (open >= 0) status('Aside 도구 호출 준비 중');
-      let safe = open >= 0 ? open : text.length;
-      if (open < 0) for (let k = Math.min(OPEN.length - 1, text.length); k > 0; k--) if (OPEN.startsWith(text.slice(-k))) { safe = text.length - k; break; }
-      if (safe > streamed) { sse(chunkObj({ content: text.slice(streamed, safe) })); streamed = safe; }
+      // Stream plain text live, holding back only unclosed or matched real tool calls outside code.
+      const { matches, holdAt } = scanToolCalls(text);
+      if (matches.length || holdAt >= 0) status('Aside 도구 호출 준비 중');
+      const cut = matches.length ? matches[0].start : (holdAt >= 0 ? holdAt : text.length);
+      if (cut > streamed) { sse(chunkObj({ content: text.slice(streamed, cut) })); streamed = cut; }
     };
     let result = await turn(s, last, onDelta, onStep);
     if (!text.trim() && result.denied_actions?.length) {

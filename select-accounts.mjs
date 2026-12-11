@@ -212,7 +212,7 @@ async function promptMultiSelect({ title, doneTitle, items, initialSelected, env
 const args = process.argv.slice(2);
 const getArg = name => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : null; };
 
-const mode = args.includes('--apply') ? 'apply' : 'select';
+const mode = args.includes('--sync') ? 'sync' : args.includes('--apply') ? 'apply' : 'select';
 const profiles = discoverProfiles();
 
 if (mode === 'select') {
@@ -266,6 +266,24 @@ if (mode === 'select') {
     }
   } catch {
     process.exit(130);
+  }
+} else if (mode === 'sync') {
+  const agyBin = findAgy(getArg('--agy'));
+  const discovered = discoverAgyModels(agyBin);
+  if (!discovered.length) {
+    console.error('오류: agy models 목록을 가져오지 못했습니다.');
+    process.exit(1);
+  }
+  const connected = profiles.filter(p => p.connected);
+  if (!connected.length) {
+    console.log('동기화할 연결된 Aside 계정이 없습니다.');
+    process.exit(0);
+  }
+  for (const p of connected) {
+    const data = readJsonSafe(p.modelsFile) || {};
+    data.providers['agy-cli'].models = discovered;
+    writeFileSync(p.modelsFile, JSON.stringify(data, null, 2) + '\n');
+    console.log(`- u/${p.id}: ${p.modelsFile} 동기화 완료 (모델 ${discovered.length}개)`);
   }
 } else {
   const port = getArg('--port') || '8317';

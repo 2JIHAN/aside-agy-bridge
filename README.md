@@ -32,6 +32,14 @@ chmod +x install.sh uninstall.sh
 - `server.mjs`: Aside의 `/v1/chat/completions` 요청을 `agy --input-format stream-json --output-format stream-json` 입출력으로 변환합니다. 첨부 이미지(`work/imgs/`)는 24시간이 지나면 자동 삭제됩니다.
 - `gate.mjs`: `agy`의 `PreToolUse` 훅으로 동작하며, 첨부 이미지 읽기와 이미지 생성을 제외한 자체 도구를 차단해 파일·터미널·네트워크 작업을 Aside 권한 체계 안에 둡니다.
 
+## 상태 확인·동기화·업데이트
+
+```bash
+./install.sh status   # 서비스, 포트, agy 버전·로그인, 연결된 계정 확인
+./install.sh sync     # 최신 agy models 기준으로 연결된 계정의 models.json 동기화
+./install.sh update   # 최신 코드 pull 후 재설치
+```
+
 ## 제거
 
 ```bash
