@@ -203,6 +203,7 @@ const CLOSE = '</' + 'tool_call>';
 // Ignore tool_call tags inside fenced code blocks (```) or inline code (`).
 function scanToolCalls(text) {
   const matches = [];
+  const bad = [];
   let inFence = false;
   let inInline = false;
   let holdAt = -1;
@@ -226,6 +227,7 @@ function scanToolCalls(text) {
         }
         while (j < text.length && /\s/.test(text[j])) j++;
         if (depth === 0 && text.startsWith(CLOSE, j)) end = j;
+        else end = text.indexOf(CLOSE, i + OPEN.length);
       } else {
         end = text.indexOf(CLOSE, i + OPEN.length);
       }
@@ -235,8 +237,13 @@ function scanToolCalls(text) {
         const j = JSON.parse(raw);
         if (j && typeof j.name === 'string') {
           matches.push({ start: i, end: end + CLOSE.length, name: j.name, arguments: JSON.stringify(j.arguments ?? {}) });
+        } else if (raw.startsWith('{')) {
+          bad.push({ start: i, end: end + CLOSE.length, raw });
         }
-      } catch { log('bad tool_call json', raw.slice(0, 200)); }
+      } catch {
+        log('bad tool_call json', raw.slice(0, 200));
+        if (raw.startsWith('{')) bad.push({ start: i, end: end + CLOSE.length, raw });
+      }
       i = end + CLOSE.length - 1;
     }
   }
@@ -245,16 +252,17 @@ function scanToolCalls(text) {
       if (OPEN.startsWith(text.slice(-k))) { holdAt = text.length - k; break; }
     }
   }
-  return { matches, holdAt };
+  return { matches, bad, holdAt };
 }
 
 function parseCalls(text) {
-  const { matches } = scanToolCalls(text);
+  const { matches, bad } = scanToolCalls(text);
   const calls = matches.map(m => ({ id: `call_${randomUUID().replace(/-/g, '').slice(0, 24)}`, type: 'function', function: { name: m.name, arguments: m.arguments } }));
+  const skip = [...matches, ...bad].sort((a, b) => a.start - b.start);
   let content = '', pos = 0;
-  for (const m of matches) { content += text.slice(pos, m.start); pos = m.end; }
+  for (const s of skip) { content += text.slice(pos, s.start); pos = s.end; }
   content += text.slice(pos);
-  return { content: content.trim(), calls };
+  return { content: content.trim(), calls, bad };
 }
 
 // ---------- HTTP ----------
@@ -311,10 +319,11 @@ async function complete(body, res, req) {
     const onDelta = d => {
       text += d;
       if (!stream) return;
-      // Stream plain text live, holding back only unclosed or matched real tool calls outside code.
-      const { matches, holdAt } = scanToolCalls(text);
-      if (matches.length || holdAt >= 0) status('Aside 도구 호출 준비 중');
-      const cut = matches.length ? matches[0].start : (holdAt >= 0 ? holdAt : text.length);
+      // Stream plain text live, holding back only unclosed or matched/bad tool calls outside code.
+      const { matches, bad, holdAt } = scanToolCalls(text);
+      if (matches.length || bad.length || holdAt >= 0) status('Aside 도구 호출 준비 중');
+      const first = Math.min(matches[0]?.start ?? Infinity, bad[0]?.start ?? Infinity);
+      const cut = first < Infinity ? first : (holdAt >= 0 ? holdAt : text.length);
       if (cut > streamed) { sse(chunkObj({ content: text.slice(streamed, cut) })); streamed = cut; }
     };
     let result = await turn(s, last, onDelta, onStep);
@@ -323,7 +332,18 @@ async function complete(body, res, req) {
       status('Aside 도구 사용으로 전환 중');
       result = await turn(s, 'Your built-in tools are disabled. Answer directly, or use the <tool_call> format with the application tools listed in <tools>.', onDelta, onStep);
     }
-    const { content, calls } = parseCalls(text);
+    let { content, calls, bad } = parseCalls(text);
+    if (bad.length) {
+      log('retrying bad tool_call json', bad.length);
+      status('도구 호출 JSON 형식 복구 중');
+      let retryText = '';
+      result = await turn(s,
+        `${bad.length} <tool_call> block(s) had invalid JSON and could not be parsed. Re-emit ONLY the failed <tool_call> block(s) with valid JSON (escape newlines as \\n and quotes as \\" inside JSON strings).`,
+        d => { retryText += d; }, onStep);
+      const retried = parseCalls(retryText);
+      calls = [...calls, ...retried.calls];
+      if (!calls.length && !content && retried.content) content = retried.content;
+    }
     s.sent = [...items, item({ role: 'assistant', content, tool_calls: calls })];
     const usage = { prompt_tokens: result.usage?.input_tokens || 0, completion_tokens: result.usage?.output_tokens || 0, total_tokens: result.usage?.total_tokens || 0 };
     log(`done ${((Date.now() - t0) / 1000).toFixed(1)}s chars=${text.length} calls=${calls.length}`);
